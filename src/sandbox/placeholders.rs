@@ -129,8 +129,10 @@ pub(super) fn create_or_update_placeholder(
 						dirfd,
 						name.as_ptr(),
 						libc::O_CREAT
-							| libc::O_EXCL | libc::O_WRONLY
-							| libc::O_NOFOLLOW | libc::O_CLOEXEC,
+							| libc::O_EXCL
+							| libc::O_WRONLY
+							| libc::O_NOFOLLOW
+							| libc::O_CLOEXEC,
 						mode_perms.unwrap() as libc::c_uint,
 					);
 					if fd < 0 {

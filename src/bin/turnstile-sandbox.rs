@@ -1231,11 +1231,15 @@ fn tracing_thread(context: &'static Context) {
 										// First, don't prompt if we don't have the
 										// requested inode access anyway on the file.
 										if !matches!(fsop, FsOperation::FsChmod(_))
-											&& !is_proc && let Ok(statx) = target_fd.statx(
-											libc::STATX_UID | libc::STATX_GID | libc::STATX_MODE,
-										) && !has_inode_permission(
-											&statx, uid, gid, need_read, need_write, need_exec,
-										) {
+											&& !is_proc
+											&& let Ok(statx) = target_fd.statx(
+												libc::STATX_UID
+													| libc::STATX_GID
+													| libc::STATX_MODE,
+											)
+											&& !has_inode_permission(
+												&statx, uid, gid, need_read, need_write, need_exec,
+											) {
 											force_continue = true;
 											debug!(
 												"{}[{}] target {} does not have the requested inode permissions; \
