@@ -251,7 +251,7 @@ fn trim_leading_slashes(path: &CStr) -> &CStr {
 
 /// `readlinkat(2)` on a [`ForeignFd`] directory and a relative `name`,
 /// returning the raw (unresolved) symlink target.
-fn readlinkat_foreign(dir_fd: &ForeignFd, name: &CStr) -> Result<OsString, io::Error> {
+pub(crate) fn readlinkat_foreign(dir_fd: &ForeignFd, name: &CStr) -> Result<OsString, io::Error> {
 	let mut buf = vec![0u8; libc::PATH_MAX as usize];
 	let ret = unsafe {
 		libc::readlinkat(
@@ -604,7 +604,7 @@ impl FsTarget {
 
 	/// Maximum number of leaf symlinks to follow, matching the kernel's
 	/// `MAXSYMLINKS`, to guard against symlink loops.
-	const MAX_SYMLINK_DEPTH: u32 = 40;
+	pub(crate) const MAX_SYMLINK_DEPTH: u32 = 40;
 
 	fn realpath_impl(&self, depth: u32) -> Result<OsString, io::Error> {
 		let path_bytes = self.path.to_bytes();

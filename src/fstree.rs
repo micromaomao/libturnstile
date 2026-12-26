@@ -211,9 +211,7 @@ impl<T> FsTree<T> {
 		}
 	}
 
-	/// Returns the data at the exact path, or None if the path is not in
-	/// the tree.
-	pub fn get(&self, path: &OsStr) -> Option<&T> {
+	fn node(&self, path: &OsStr) -> Option<&FsTreeNode<T>> {
 		let mut current = &self.root;
 		for comp in path_to_components(path) {
 			if let Some(v) = current.children.get(comp.name) {
@@ -222,7 +220,19 @@ impl<T> FsTree<T> {
 				return None;
 			}
 		}
-		current.data.as_ref()
+		Some(current)
+	}
+
+	/// Returns the data at the exact path, or None if the path is not in
+	/// the tree.
+	pub fn get(&self, path: &OsStr) -> Option<&T> {
+		self.node(path)?.data.as_ref()
+	}
+
+	/// Returns true if the given path exists in the tree, and has any
+	/// descendants in the tree.
+	pub fn has_descendants(&self, path: &OsStr) -> bool {
+		self.node(path).is_some_and(|n| !n.children.is_empty())
 	}
 
 	/// Returns a mutable reference to the data at the exact path, or None

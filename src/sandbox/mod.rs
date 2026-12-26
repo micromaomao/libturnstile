@@ -6,6 +6,7 @@ mod mount_obj;
 mod mountinfo;
 mod namespace;
 mod placeholders;
+mod resolve;
 mod upgrade;
 mod utils;
 
@@ -28,6 +29,7 @@ pub use bind_mount_sandbox::*;
 pub use managed_bind_mount_sandbox::*;
 pub use mount_attributes::*;
 pub use placeholders::*;
+pub use resolve::*;
 pub use upgrade::RequestHandle;
 
 #[cfg(test)]

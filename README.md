@@ -116,10 +116,12 @@ tscfg --clear
 - Support dynamic manipulation of the sandbox's view of the filesystem
   using bind mounts or placeholder files in a tmpfs.
 - Supports differentiating read and execute permission needs.
-- The example `turnstile-sandbox` binary implements config parsing, launching
-  a program on denials to prompt the user, symlink chasing to expose the
-  full set of required paths, and mapping places like /tmp to a separate
-  location, as specified in the config.
+- Support controlling the exposure of symlinks, or automatically exposes
+  them when needed by a request.
+- The example `turnstile-sandbox` binary implements config parsing,
+  launching a program on denials to prompt the user, mapping places like
+  /tmp to a separate location as specified in the config, and ignore rules
+  that silence requests.
 
 ## Goals
 
