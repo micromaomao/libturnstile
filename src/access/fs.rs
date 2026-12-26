@@ -594,6 +594,10 @@ impl FsTarget {
 	/// is set for `AT_SYMLINK_NOFOLLOW` as well as dentry-name operations
 	/// like `mkdir` / `unlink` / `rename`).  The final component need not
 	/// exist.
+	///
+	/// If the path ends with a trailing `/` or its final component is `.`
+	/// or `..`, the returned path may end in `/.`.  This preserves the
+	/// requirement that the resolved path name a directory.
 	pub fn realpath(&self) -> Result<OsString, io::Error> {
 		self.realpath_impl(0)
 	}
