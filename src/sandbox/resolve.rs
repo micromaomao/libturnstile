@@ -96,7 +96,9 @@ pub struct CheckCoveredResult {
 	pub need_read: bool,
 	pub need_write: bool,
 	pub need_exec: bool,
-	pub opaque: bool,
+	/// Unwalked components relative to an opaque grant, for display only.
+	/// They may contain symlinks or `..` and are not part of the grant.
+	pub opaque_suffix: Option<OsString>,
 	// Include redirects we left via symlinks or `..` in reconciliation checks.
 	pub(super) traversed: Vec<OsString>,
 }
@@ -214,9 +216,10 @@ fn open_component(dfd: i32, path: &OsStr) -> io::Result<ForeignFd> {
 }
 
 fn prepend_components(queue: &mut VecDeque<OsString>, path: &[u8]) {
-	// A trailing slash forces the preceding component to be a directory.
+	// Keep the trailing slash distinct from an explicit `.` for display.
+	// Both force the preceding component to be a directory.
 	if path.ends_with(b"/") {
-		queue.push_front(OsString::from("."));
+		queue.push_front(OsString::new());
 	}
 	for name in path.rsplit(|&b| b == b'/').filter(|s| !s.is_empty()) {
 		queue.push_front(OsStr::from_bytes(name).to_owned());
@@ -413,6 +416,8 @@ impl FsTree<ManagedTreeEntry> {
 						if base.as_deref() == Some(path.as_os_str()) {
 							break;
 						}
+						let Some(name) = path.file_name() else { break };
+						remaining.push_front(name.to_owned());
 						path.pop();
 					}
 					opaque = true;
@@ -432,6 +437,7 @@ impl FsTree<ManagedTreeEntry> {
 				.iter()
 				.any(|root| host_path.starts_with(root))
 			{
+				remaining.push_front(name);
 				opaque = true;
 				break;
 			}
@@ -551,7 +557,7 @@ impl FsTree<ManagedTreeEntry> {
 			need_read,
 			need_write,
 			need_exec: p.exec,
-			opaque,
+			opaque_suffix: opaque.then(|| remaining.make_contiguous().join(OsStr::new("/"))),
 			traversed,
 		})
 	}
@@ -808,6 +814,21 @@ mod tests {
 	}
 
 	#[test]
+	fn opaque_suffix_keeps_unwalked_link_and_request_components() {
+		let tmp = Temp::new();
+		symlink("/proc/self", tmp.0.join("process")).unwrap();
+		let op = read(&tmp.0.join("process/fd/../status/"));
+		let checks = FsTree::new()
+			.check_covered(&op, &ResolveOptions::default())
+			.unwrap();
+		assert_eq!(checks[0].sandbox_path, "/proc");
+		assert_eq!(
+			checks[0].opaque_suffix.as_deref(),
+			Some(OsStr::new("self/fd/../status/"))
+		);
+	}
+
+	#[test]
 	fn opaque_and_normal_operands_are_independent() {
 		let tmp = Temp::new();
 		symlink("/virtual", tmp.0.join("link")).unwrap();
@@ -819,10 +840,14 @@ mod tests {
 			exchange: false,
 		});
 		let checks = tree.check_covered(&op, &ResolveOptions::default()).unwrap();
-		assert!(checks[0].opaque && checks[0].need_read && checks[0].need_write);
+		assert_eq!(
+			checks[0].opaque_suffix.as_deref(),
+			Some(OsStr::new("self/fd/4"))
+		);
+		assert!(checks[0].need_read && checks[0].need_write);
 		assert_eq!(checks[0].sandbox_path, "/virtual");
 		assert_eq!(checks[0].missing_symlinks().count(), 1);
-		assert!(!checks[1].opaque);
+		assert!(checks[1].opaque_suffix.is_none());
 		assert_eq!(checks[1].requested_path().as_ref(), tmp.0.join("dest"));
 	}
 
@@ -866,7 +891,11 @@ mod tests {
 			opaque_host_paths: vec![tmp.0.clone()],
 		};
 		let checks = FsTree::new().check_covered(&op, &opts).unwrap();
-		assert!(checks[0].opaque && checks[0].need_read);
+		assert_eq!(
+			checks[0].opaque_suffix.as_deref(),
+			Some(OsStr::new("sub/missing"))
+		);
+		assert!(checks[0].need_read);
 		assert_eq!(checks[0].sandbox_path, tmp.0);
 	}
 

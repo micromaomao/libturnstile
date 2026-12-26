@@ -551,7 +551,7 @@ fn decide_request(
 		d.need_exec |= c.need_exec;
 		if context.prompter.is_some()
 			&& !matches!(op, FsOperation::FsChmod(_))
-			&& !c.opaque
+			&& c.opaque_suffix.is_none()
 			&& let Some(host) = &c.host_source
 			&& let Ok(st) = host
 				.fd

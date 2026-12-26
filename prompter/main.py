@@ -953,17 +953,45 @@ class PrompterDialog(QtWidgets.QDialog):
 
     def _build_request_table(self, request):
         perms = request.get("rwx_permissions", [])
-        table = QtWidgets.QTableWidget(len(perms), 2)
+        table = QtWidgets.QTableWidget(0, 2)
         table.setHorizontalHeaderLabels(["access", "path"])
         table.verticalHeader().setVisible(False)
         table.setEditTriggers(QtWidgets.QAbstractItemView.NoEditTriggers)
         table.setSelectionMode(QtWidgets.QAbstractItemView.NoSelection)
-        for row, perm in enumerate(perms):
-            need_read, need_write, need_exec = needed_perms(perm)
-            table.setItem(
-                row, 0, QtWidgets.QTableWidgetItem(rwx_string(need_read, need_write, need_exec))
-            )
-            table.setItem(row, 1, QtWidgets.QTableWidgetItem(target_path(perm)))
+        seen_links = set()
+        for perm in perms:
+            row = table.rowCount()
+            table.insertRow(row)
+            table.setItem(row, 0, QtWidgets.QTableWidgetItem(rwx_string(*needed_perms(perm))))
+            path = target_path(perm)
+            suffix = perm.get("opaque_suffix")
+            if suffix is None:
+                table.setItem(row, 1, QtWidgets.QTableWidgetItem(path))
+            else:
+                color = table.palette().color(QtGui.QPalette.ColorRole.Text)
+                color.setAlphaF(0.5)
+                tint = color.name(QtGui.QColor.NameFormat.HexArgb)
+                tail = ("" if path == "/" else "/") + suffix
+                label = QtWidgets.QLabel()
+                label.setTextFormat(QtCore.Qt.RichText)
+                label.setContentsMargins(3, 0, 3, 0)
+                label.setText(
+                    f'<span style="white-space: pre">{html.escape(path)}'
+                    f'<span style="color: {tint}">{html.escape(tail)}</span></span>'
+                )
+                label.setToolTip(f"Access would be granted at {path}")
+                table.setCellWidget(row, 1, label)
+
+            for link in perm.get("missing_symlinks", []):
+                if link["path"] in seen_links:
+                    continue
+                seen_links.add(link["path"])
+                row = table.rowCount()
+                table.insertRow(row)
+                item = QtWidgets.QTableWidgetItem(link["path"])
+                item.setToolTip("This symlink would be created within the sandbox")
+                table.setItem(row, 0, QtWidgets.QTableWidgetItem("---"))
+                table.setItem(row, 1, item)
         self.table = table
         self._fit_table()
         return table

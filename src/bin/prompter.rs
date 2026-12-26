@@ -1,4 +1,5 @@
 use std::{
+	borrow::Cow,
 	ffi::OsStr,
 	io::{self, Write},
 	os::fd::{AsRawFd, BorrowedFd},
@@ -58,7 +59,8 @@ pub struct ResolvedPermission<'a> {
 	read: bool,
 	write: bool,
 	exec: bool,
-	opaque: bool,
+	/// Unwalked path suffix, or `None` for a non-opaque target.
+	opaque_suffix: Option<Cow<'a, str>>,
 	target_covered: bool,
 	grant_attrs: MountAttributes,
 	covering_mount: Option<&'a Path>,
@@ -88,7 +90,7 @@ impl<'a> From<&'a CheckCoveredResult> for ResolvedPermission<'a> {
 			read: c.need_read,
 			write: c.need_write,
 			exec: c.need_exec,
-			opaque: c.opaque,
+			opaque_suffix: c.opaque_suffix.as_deref().map(OsStr::to_string_lossy),
 			target_covered: c.target_covered(),
 			grant_attrs: c.grant_attrs(),
 			covering_mount: c.matching_entry.as_ref().and_then(|m| {
