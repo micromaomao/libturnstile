@@ -304,36 +304,9 @@ def rwx_string(need_read, need_write, need_exec):
 
 
 def target_path(perm):
-    """The displayed/host path of a rwx_permission, normalised.
-
-    rwx_permission targets are already symlink-free due to realpath,
-    so collapsing ``.`` / ``..`` and redundant slashes lexically yields
-    the real path.
-    """
-    return os.path.normpath(perm["target"]["path"])
-
-
-def grant_path_for(perm, create_like=False):
-    """Host path the permission is really required on.
-
-    For directory operations (create / unlink / rename / ...) the
-    permission is normally required on the *parent* directory of the
-    target, so we grant there.
-
-    Exception: for create-like operations (open ``O_CREAT``, mkdir,
-    symlink, mknod) whose target *already exists* on the host, no entry
-    will actually be created in the parent - continuing the syscall will
-    instead open the existing entry or fail with ``EEXIST``.  In that case
-    we can grant on the target itself rather than exposing write on the
-    whole parent directory.  (The parent is still offered as a widen-able
-    node in the tree if the user wants it.)
-    """
-    path = target_path(perm)
-    if perm.get("is_dir_op"):
-        if create_like and os.path.lexists(path):
-            return path
-        path = os.path.dirname(path.rstrip("/")) or "/"
-    return path
+    """Display the affected entry, even when granting its parent."""
+    path = perm["target"]["path"]
+    return os.path.join(path, perm["child_name"]) if perm.get("child_name") else path
 
 
 def operation_name(access_request):
@@ -355,6 +328,7 @@ class FsNode:
     def __init__(self, name, path, depth, parent):
         self.name = name
         self.path = path
+        self.host_path = path
         self.depth = depth
         self.parent = parent
         self.children = {}
@@ -569,7 +543,7 @@ class TreeWidget(QtWidgets.QWidget):
 
     def _build(self, grants):
         """Insert every grant path into the trie and seed required perms."""
-        for path, need_write, need_exec in grants:
+        for path, host_path, covering_mount, need_write, need_exec in grants:
             node = self.root
             for comp in path.strip("/").split("/"):
                 if comp:
@@ -579,6 +553,14 @@ class TreeWidget(QtWidgets.QWidget):
             node.own_r = True
             node.own_w = node.own_w or need_write
             node.own_x = node.own_x or need_exec
+            # Widening a grant inside a redirect must preserve the mapping,
+            # but only as far up as the mount that introduced it.
+            while node and host_path:
+                node.host_path = host_path
+                if node.path == covering_mount or not covering_mount:
+                    break
+                node = node.parent
+                host_path = os.path.dirname(host_path)
 
     def _flatten(self, node):
         self.nodes_preorder.append(node)
@@ -671,13 +653,13 @@ class TreeWidget(QtWidgets.QWidget):
         if node.children:
             return True
         try:
-            return os.path.isdir(node.path)
+            return os.path.isdir(node.host_path)
         except OSError:
             return False
 
     def _set_redirect(self, node):
         """Ask for a host path and redirect ``node``'s mount there."""
-        start = node.redirect or node.path
+        start = node.redirect or node.host_path
         if self._node_is_dir(node):
             path = QtWidgets.QFileDialog.getExistingDirectory(
                 self, "Redirect %s to host directory" % node.path, start
@@ -842,7 +824,7 @@ class TreeWidget(QtWidgets.QWidget):
             result.append(
                 {
                     "mount_point": node.path,
-                    "host_path": node.path,
+                    "host_path": node.host_path,
                     "attrs": {
                         "readonly": not node.eff_w,
                         "noexec": not node.eff_x,
@@ -971,17 +953,45 @@ class PrompterDialog(QtWidgets.QDialog):
 
     def _build_request_table(self, request):
         perms = request.get("rwx_permissions", [])
-        table = QtWidgets.QTableWidget(len(perms), 2)
+        table = QtWidgets.QTableWidget(0, 2)
         table.setHorizontalHeaderLabels(["access", "path"])
         table.verticalHeader().setVisible(False)
         table.setEditTriggers(QtWidgets.QAbstractItemView.NoEditTriggers)
         table.setSelectionMode(QtWidgets.QAbstractItemView.NoSelection)
-        for row, perm in enumerate(perms):
-            need_read, need_write, need_exec = needed_perms(perm)
-            table.setItem(
-                row, 0, QtWidgets.QTableWidgetItem(rwx_string(need_read, need_write, need_exec))
-            )
-            table.setItem(row, 1, QtWidgets.QTableWidgetItem(target_path(perm)))
+        seen_links = set()
+        for perm in perms:
+            row = table.rowCount()
+            table.insertRow(row)
+            table.setItem(row, 0, QtWidgets.QTableWidgetItem(rwx_string(*needed_perms(perm))))
+            path = target_path(perm)
+            suffix = perm.get("opaque_suffix")
+            if suffix is None:
+                table.setItem(row, 1, QtWidgets.QTableWidgetItem(path))
+            else:
+                color = table.palette().color(QtGui.QPalette.ColorRole.Text)
+                color.setAlphaF(0.5)
+                tint = color.name(QtGui.QColor.NameFormat.HexArgb)
+                tail = ("" if path == "/" else "/") + suffix
+                label = QtWidgets.QLabel()
+                label.setTextFormat(QtCore.Qt.RichText)
+                label.setContentsMargins(3, 0, 3, 0)
+                label.setText(
+                    f'<span style="white-space: pre">{html.escape(path)}'
+                    f'<span style="color: {tint}">{html.escape(tail)}</span></span>'
+                )
+                label.setToolTip(f"Access would be granted at {path}")
+                table.setCellWidget(row, 1, label)
+
+            for link in perm.get("missing_symlinks", []):
+                if link["path"] in seen_links:
+                    continue
+                seen_links.add(link["path"])
+                row = table.rowCount()
+                table.insertRow(row)
+                item = QtWidgets.QTableWidgetItem(link["path"])
+                item.setToolTip("This symlink would be created within the sandbox")
+                table.setItem(row, 0, QtWidgets.QTableWidgetItem("---"))
+                table.setItem(row, 1, item)
         self.table = table
         self._fit_table()
         return table
@@ -1139,32 +1149,27 @@ def main():
     request = json.load(sys.stdin)
     perms = request.get("rwx_permissions", [])
 
-    # Create-like operations (open O_CREAT, mkdir, symlink, mknod) can be
-    # granted on an already-existing target instead of its parent; see
-    # grant_path_for.  Operations that genuinely mutate the parent
-    # (unlink, rename, link) must not, so gate on the operation type.
-    op_name = operation_name(request.get("access_request", {}))
-    create_like = op_name in ("FsOpen", "FsCreate")
-
     # Resolve-only requests (no r/w/x) are always allowed via match_host
     # placeholders and never shown in the UI.  Everything else becomes an
     # editable grant in the tree.
     placeholders = []
     seen_placeholders = set()
-    grants = {}
+    grant_list = []
     for perm in perms:
+        if perm["target_covered"]:
+            continue
+        path = perm["target"]["path"]
         need_read, need_write, need_exec = needed_perms(perm)
         if not (need_read or need_write or need_exec):
-            path = target_path(perm)
             if path not in seen_placeholders:
                 seen_placeholders.add(path)
                 placeholders.append({"path": path, "match_host": True})
             continue
-        path = grant_path_for(perm, create_like)
-        cur_w, cur_x = grants.get(path, (False, False))
-        grants[path] = (cur_w or need_write, cur_x or need_exec)
-
-    grant_list = [(path, w, x) for path, (w, x) in grants.items()]
+        attrs = perm["grant_attrs"]
+        grant_list.append(
+            (path, perm["target"]["host_path"], perm["covering_mount"],
+             not attrs["readonly"], not attrs["noexec"])
+        )
 
     if not grant_list:
         # Nothing to decide interactively: just allow the resolve-only

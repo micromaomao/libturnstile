@@ -1,19 +1,22 @@
 use std::{
+	borrow::Cow,
+	ffi::OsStr,
 	io::{self, Write},
 	os::fd::{AsRawFd, BorrowedFd},
-	os::unix::process::CommandExt,
+	os::unix::{ffi::OsStrExt, process::CommandExt},
+	path::Path,
 	process::{Command, Stdio},
 };
 
 use libturnstile::{
-	ManagedMountPoint, ManagedPlaceholder,
-	access::{AccessRequest, fs::RwxPermission},
+	CheckCoveredResult, ManagedMountPoint, ManagedPlaceholder, ManagedTreeEntry, MountAttributes,
+	access::AccessRequest,
 };
 use log::debug;
 use serde::{Deserialize, Serialize};
 
 #[derive(Serialize, Debug, Clone)]
-pub struct PrompterRequest {
+pub struct PrompterRequest<'a> {
 	/// Randomly generated ID for this instance of the turnstile-sandbox.
 	/// This will be the same value for all requests coming from this
 	/// sandbox.
@@ -34,25 +37,74 @@ pub struct PrompterRequest {
 	/// serialized target falls back to the raw path the process passed
 	/// (with `valid: false`).  Prefer `rwx_permissions` for deciding what
 	/// to mount.
-	pub access_request: AccessRequest,
+	pub access_request: &'a AccessRequest,
 	/// An opened fd number (passed to the prompter) for the /proc/<pid>
 	/// directory of the requesting process, or null if opening this fd
 	/// failed.
 	pub pidfd: Option<u32>,
 	/// For filesystem operations, this is the request represented in a
-	/// "r/w/x <file>" format.
-	///
-	/// The target paths here are resolved against the real host root, so
-	/// all symlinks (including ones not yet mirrored into the sandbox)
-	/// are already followed and the paths are canonical host paths.  A
-	/// prompter can therefore just echo a path straight back as an
-	/// `add_mounts` / `add_placeholders` entry and set
-	/// [`auto_add_symlinks`](PrompterResponse::auto_add_symlinks) to let
-	/// turnstile-sandbox recreate the intermediate symlinks needed for
-	/// the process's original (pre-resolution) path to keep working.
-	pub rwx_permissions: Vec<RwxPermission>,
+	/// "r/w/x <file>" format.  Symlinks are identified and their target
+	/// chased, where applicable.
+	pub rwx_permissions: Vec<ResolvedPermission<'a>>,
 	/// Path to the config file
 	pub config_path: String,
+}
+
+#[derive(Serialize, Debug, Clone)]
+pub struct ResolvedPermission<'a> {
+	/// The resolved target, or its parent for operations changing a
+	/// directory's content (in which case child_name is set)
+	target: Target<'a>,
+	child_name: Option<&'a Path>,
+	read: bool,
+	write: bool,
+	exec: bool,
+	/// Unwalked path suffix, or `None` for a non-opaque target.
+	opaque_suffix: Option<Cow<'a, str>>,
+	target_covered: bool,
+	grant_attrs: MountAttributes,
+	covering_mount: Option<&'a Path>,
+	missing_symlinks: Vec<MissingSymlink<'a>>,
+}
+
+#[derive(Serialize, Debug, Clone)]
+struct Target<'a> {
+	path: &'a Path,
+	host_path: Option<&'a Path>,
+}
+
+#[derive(Serialize, Debug, Clone)]
+struct MissingSymlink<'a> {
+	path: &'a Path,
+	target: &'a Path,
+}
+
+impl<'a> From<&'a CheckCoveredResult> for ResolvedPermission<'a> {
+	fn from(c: &'a CheckCoveredResult) -> Self {
+		Self {
+			target: Target {
+				path: Path::new(&c.sandbox_path),
+				host_path: c.host_source.as_ref().map(|s| Path::new(&s.path)),
+			},
+			child_name: c.child_name.as_deref().map(Path::new),
+			read: c.need_read,
+			write: c.need_write,
+			exec: c.need_exec,
+			opaque_suffix: c.opaque_suffix.as_deref().map(OsStr::to_string_lossy),
+			target_covered: c.target_covered(),
+			grant_attrs: c.grant_attrs(),
+			covering_mount: c.matching_entry.as_ref().and_then(|m| {
+				matches!(m.entry, ManagedTreeEntry::BindMount(_)).then(|| Path::new(&m.path))
+			}),
+			missing_symlinks: c
+				.missing_symlinks()
+				.map(|hop| MissingSymlink {
+					path: Path::new(&hop.sandbox_path),
+					target: Path::new(OsStr::from_bytes(hop.symlink.target.as_bytes())),
+				})
+				.collect(),
+		}
+	}
 }
 
 #[derive(Deserialize, Debug, Clone)]
@@ -77,9 +129,30 @@ where
 	Ok(value)
 }
 
+// Prompters may still echo a trailing "/." from access_request. Other
+// dot components cannot be passed to FsTree without resolving them first.
+fn deserialize_sandbox_path<'de, D: serde::Deserializer<'de>>(
+	deserializer: D,
+) -> Result<String, D::Error> {
+	let mut path = String::deserialize(deserializer)?;
+	if path.ends_with("/.") {
+		path.truncate((path.len() - 2).max(1));
+	}
+	if !path.starts_with('/')
+		|| path.contains('\0')
+		|| (path != "/" && path[1..].split('/').any(|s| matches!(s, "" | "." | "..")))
+	{
+		return Err(serde::de::Error::custom(
+			"expected a canonical absolute sandbox path",
+		));
+	}
+	Ok(path)
+}
+
 #[derive(Deserialize, Debug, Clone)]
 pub struct MountsToAdd {
 	/// The path to mount on.
+	#[serde(deserialize_with = "deserialize_sandbox_path")]
 	pub mount_point: String,
 	#[serde(flatten)]
 	pub mount: ManagedMountPoint,
@@ -88,6 +161,7 @@ pub struct MountsToAdd {
 #[derive(Deserialize, Debug, Clone)]
 pub struct PlaceholderToAdd {
 	/// The path to create the placeholder at.
+	#[serde(deserialize_with = "deserialize_sandbox_path")]
 	pub path: String,
 	/// If set, turnstile-sandbox stats the host path at `path` (no
 	/// symlink following) and mirrors its type/metadata as the
@@ -119,8 +193,7 @@ pub struct PrompterResponse {
 	#[serde(default)]
 	pub add_placeholders: Vec<PlaceholderToAdd>,
 	/// If set, turnstile-sandbox will automatically create placeholders
-	/// for symlinks that are necessary to resolve the requested path (see
-	/// create_symlinks_for_user_path).  It is also possible for the
+	/// for missing symlinks across all operands. It is also possible for the
 	/// prompter to manually implement this by adding placeholders.
 	#[serde(default)]
 	pub auto_add_symlinks: bool,

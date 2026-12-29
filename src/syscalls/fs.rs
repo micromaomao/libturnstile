@@ -47,7 +47,7 @@ fn handle_access_like(
 
 fn handle_open_like(
 	_req: &mut RequestContext,
-	target: FsTarget,
+	mut target: FsTarget,
 	create_mode: Option<libc::mode_t>,
 	openat_flags: Option<u64>,
 	_openat2_resolve: Option<u64>,
@@ -62,6 +62,10 @@ fn handle_open_like(
 		flags & libc::O_PATH == 0 && (flags & libc::O_RDWR != 0 || flags & libc::O_WRONLY == 0);
 	let need_write =
 		flags & libc::O_PATH == 0 && (flags & libc::O_RDWR != 0 || flags & libc::O_WRONLY != 0);
+	// O_EXCL implies O_NOFOLLOW
+	let no_follow = flags & libc::O_NOFOLLOW != 0
+		|| (flags & libc::O_PATH == 0 && flags & libc::O_CREAT != 0 && flags & libc::O_EXCL != 0);
+	target.no_follow = no_follow;
 
 	// Create if O_CREAT is set, or if there are no openat_flags (for creat()).
 	let create_mode = if flags & libc::O_CREAT != 0 || openat_flags.is_none() {

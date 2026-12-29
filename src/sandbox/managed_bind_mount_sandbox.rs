@@ -6,17 +6,20 @@ use std::{
 		fd::{AsRawFd, FromRawFd, OwnedFd},
 		unix::{ffi::OsStrExt, ffi::OsStringExt},
 	},
-	sync::{Arc, Mutex, OnceLock},
+	sync::{
+		Arc, Mutex, OnceLock,
+		atomic::{AtomicBool, Ordering},
+	},
 };
 
 use log::{debug, error, info, warn};
 
 use crate::{
 	BindMountSandboxError,
-	access::fs::ForeignFd,
+	access::fs::{ForeignFd, FsOperation},
 	fstree::FsTree,
 	sandbox::{
-		SandboxOptions,
+		CheckCoveredResult, ResolveOptions, SandboxOptions,
 		bind_mount_sandbox::BindMountSandbox,
 		mount_attributes::MountAttributes,
 		mount_obj::MountObj,
@@ -305,6 +308,8 @@ fn check_path_no_nul(path: &OsStr) -> Result<(), BindMountSandboxError> {
 #[derive(Debug)]
 pub struct ManagedBindMountSandbox {
 	pub(super) sandbox: BindMountSandbox,
+	pub resolve_options: ResolveOptions,
+	last_reconcile_failed: AtomicBool,
 	/// The desired policy, which may not match the actual current mount
 	/// tree, if for example some mount or unmount operations failed
 	/// during reconciliation.
@@ -320,6 +325,8 @@ impl ManagedBindMountSandbox {
 	pub fn new(options: SandboxOptions) -> Result<Self, BindMountSandboxError> {
 		Ok(Self {
 			sandbox: BindMountSandbox::new(options)?,
+			resolve_options: ResolveOptions::default(),
+			last_reconcile_failed: AtomicBool::new(false),
 			current_policy: Mutex::new(FsTree::new()),
 			current_placeholder_tree: Mutex::new(FsTree::new()),
 			current_mount_tree: Mutex::new(FsTree::new()),
@@ -943,6 +950,8 @@ impl ManagedBindMountSandbox {
 
 		*current_pt = new_pt;
 		*current_mt = new_mt;
+		self.last_reconcile_failed
+			.store(!errors.is_empty(), Ordering::Relaxed);
 		for (path, err) in &errors {
 			warn!("reconcile: error applying {:?}: {}", path, err);
 		}
@@ -1132,30 +1141,145 @@ impl ManagedBindMountSandbox {
 		out
 	}
 
-	pub fn check_covered<'a>(
+	/// Check whether the sandbox policy grants the access required by `op`.
+	///
+	/// This calls [`FsTree::check_covered`] on the desired policy using
+	/// [`self.resolve_options`](Self::resolve_options). If every result is
+	/// [`covered`](CheckCoveredResult::covered), no further grant is needed.
+	/// Otherwise the caller can inspect the missing permissions and symlinks
+	/// before deciding whether to call [`grant_access`](Self::grant_access).
+	///
+	/// Coverage describes what was granted, not what the kernel will allow.
+	/// For example, a failed bind mount should not cause a second prompt.
+	/// If the last reconciliation failed and a rule used by this walk is
+	/// missing or differs in the live sandbox, this method retries
+	/// reconciliation without changing the policy. Retry failures are
+	/// logged; only path resolution errors are returned to the caller.
+	pub fn check_covered(
 		&self,
-		path: &CStr,
-		need_write: bool,
-		need_exec: bool,
-	) -> Result<(bool, Option<ManagedMountPoint>), BindMountSandboxError> {
-		validate_sandbox_path(path)?;
-		match self
-			.current_mount_tree
+		op: &FsOperation,
+	) -> io::Result<smallvec::SmallVec<[CheckCoveredResult; 2]>> {
+		let policy = self
+			.current_policy
 			.lock()
-			.expect("current_mount_tree lock poisoned")
-			.find(OsStr::from_bytes(path.to_bytes()), |_, _| true)
-		{
-			None => return Ok((false, None)),
-			Some((_, mnt)) => {
-				if need_write && mnt.user.attrs.readonly {
-					return Ok((false, Some(mnt.user.clone())));
-				}
-				if need_exec && mnt.user.attrs.noexec {
-					return Ok((false, Some(mnt.user.clone())));
-				}
-				Ok((true, Some(mnt.user.clone())))
+			.expect("current_policy lock poisoned");
+		let checks = policy.check_covered(op, &self.resolve_options)?;
+		if self.last_reconcile_failed.load(Ordering::Relaxed) {
+			let mut pt = self
+				.current_placeholder_tree
+				.lock()
+				.expect("current_placeholder_tree lock poisoned");
+			let mut mt = self
+				.current_mount_tree
+				.lock()
+				.expect("current_mount_tree lock poisoned");
+			let missing = checks.iter().any(|check| {
+				let entries = check
+					.symlinks
+					.iter()
+					.filter_map(|hop| hop.covered_by.as_ref())
+					.chain(&check.matching_entry);
+				check
+					.traversed
+					.iter()
+					.chain(entries.map(|e| &e.path))
+					.any(|path| match policy.get(path) {
+						Some(ManagedTreeEntry::BindMount(mp)) => {
+							mt.get(path).map(|m| &m.user) != Some(mp)
+						}
+						Some(ManagedTreeEntry::Placeholder(ph)) => pt.get(path) != Some(ph),
+						None => false,
+					})
+			});
+			if missing {
+				self.reconcile(&mut pt, &mut mt, &policy, None);
 			}
 		}
+		Ok(checks)
+	}
+
+	/// Mirror missing hops, but never replace a rule added since the check.
+	pub fn add_missing_symlinks(
+		&self,
+		checks: &[CheckCoveredResult],
+	) -> Result<(), BindMountSandboxError> {
+		for hop in checks.iter().flat_map(CheckCoveredResult::missing_symlinks) {
+			let (mut policy, mut pt, mut mt) = self.lock_trees();
+			if policy.matching_entry(&hop.sandbox_path).is_some() {
+				continue;
+			}
+			policy.insert(
+				&hop.sandbox_path,
+				ManagedTreeEntry::Placeholder(ManagedPlaceholder::Symlink(hop.symlink.clone())),
+			);
+			let errors = self.reconcile(&mut pt, &mut mt, &policy, None);
+			pick_error_for_path(errors, &hop.sandbox_path)?;
+		}
+		Ok(())
+	}
+
+	/// Grant the requested access at the resolved paths, including missing
+	/// symlinks. Callers can instead grant individual rules and hops themselves.
+	pub fn grant_access(&self, checks: &[CheckCoveredResult]) -> Result<(), BindMountSandboxError> {
+		for check in checks.iter().filter(|c| !c.target_covered()) {
+			let path = &check.sandbox_path;
+			let (mut policy, mut pt, mut mt) = self.lock_trees();
+			let current = policy.matching_entry(path);
+			let entry = if check.resolve_only() {
+				if current.is_some() {
+					continue;
+				}
+				let ph = check
+					.to_placeholder()
+					.map_err(BindMountSandboxError::ResolveSandboxPath)?;
+				ManagedTreeEntry::Placeholder(ph)
+			} else {
+				let source = check.host_source.as_ref().ok_or_else(|| {
+					BindMountSandboxError::ResolveSandboxPath(io::Error::new(
+						io::ErrorKind::NotFound,
+						format!("no host source for {path:?}"),
+					))
+				})?;
+				let mut attrs = check.grant_attrs();
+				// An earlier operand may already have widened the same mount.
+				if let Some(ManagedTreeEntry::BindMount(mp)) = current.map(|m| m.entry) {
+					attrs.readonly &= mp.attrs.readonly;
+					attrs.noexec &= mp.attrs.noexec;
+				}
+				ManagedTreeEntry::BindMount(ManagedMountPoint {
+					host_path: CString::new(source.path.as_bytes())
+						.expect("resolved path without NUL"),
+					attrs,
+				})
+			};
+			policy.insert(path, entry);
+			prune_useless_mounts(&mut policy);
+			let errors = self.reconcile(&mut pt, &mut mt, &policy, None);
+			pick_error_for_path(errors, path)?;
+		}
+		self.add_missing_symlinks(checks)
+	}
+
+	/// Widen existing descendant rules without making ephemeral mounts permanent.
+	pub fn widen_descendant_permissions(
+		&self,
+		path: &OsStr,
+		attrs: MountAttributes,
+	) -> Result<(), BindMountSandboxError> {
+		if attrs == MountAttributes::ro() {
+			return Ok(());
+		}
+		let (mut policy, mut pt, mut mt) = self.lock_trees();
+		if !policy.widen_descendant_permissions(path, attrs) {
+			return Ok(());
+		}
+		prune_useless_mounts(&mut policy);
+		for (p, e) in self.reconcile(&mut pt, &mut mt, &policy, None) {
+			if std::path::Path::new(&p).starts_with(path) {
+				return Err(e);
+			}
+		}
+		Ok(())
 	}
 
 	pub fn has_placeholder(&self, path: &CStr) -> Result<bool, BindMountSandboxError> {
@@ -1220,6 +1344,82 @@ mod tests {
 		mountinfo::parse_mountinfo(raw)
 			.iter()
 			.any(|entry| entry.mount_point.as_encoded_bytes() == mountpoint)
+	}
+
+	#[test]
+	fn grant_missing_hops_for_both_operands() {
+		use crate::access::fs::{FsTarget, OriginalHandle, RenameOperation};
+		let Some(sb) = try_new_sandbox() else {
+			return;
+		};
+		let base = std::env::temp_dir().join(format!("turnstile-grant-{}", rand::random::<u64>()));
+		std::fs::create_dir(&base).unwrap();
+		std::fs::create_dir(base.join("data")).unwrap();
+		let target = |link: &str, child: &str| {
+			std::os::unix::fs::symlink("data", base.join(link)).unwrap();
+			let path = base.join(link).join(child);
+			FsTarget::new(
+				ForeignFd::from_path(c"/").unwrap(),
+				CString::new(&path.as_os_str().as_bytes()[1..]).unwrap(),
+				true,
+				OriginalHandle::Root,
+			)
+		};
+		let op = FsOperation::FsRename(RenameOperation {
+			from: target("first", "old"),
+			to: target("second", "new"),
+			exchange: false,
+		});
+		let checks = sb.check_covered(&op).unwrap();
+		assert_eq!(checks.len(), 2);
+		assert!(
+			checks
+				.iter()
+				.all(|c| !c.target_covered() && c.missing_symlinks().count() == 1)
+		);
+		sb.grant_access(&checks).unwrap();
+		assert!(
+			sb.check_covered(&op)
+				.unwrap()
+				.iter()
+				.all(CheckCoveredResult::covered)
+		);
+		for name in ["first", "second"] {
+			let path = CString::new(base.join(name).as_os_str().as_bytes()).unwrap();
+			assert!(sb.has_placeholder(&path).unwrap());
+		}
+		std::fs::remove_dir_all(base).unwrap();
+	}
+
+	#[test]
+	fn retry_only_when_a_failed_rule_is_used() {
+		use crate::access::fs::{FsTarget, OriginalHandle};
+		let Some(sb) = try_new_sandbox() else {
+			return;
+		};
+		let host = std::env::temp_dir().join(format!("turnstile-retry-{}", rand::random::<u64>()));
+		let path = OsStr::new("/retry");
+		let mp = ManagedMountPoint {
+			host_path: CString::new(host.as_os_str().as_bytes()).unwrap(),
+			attrs: MountAttributes::ro(),
+		};
+		assert!(sb.add_or_update_mount(path, mp).is_err());
+		std::fs::create_dir(&host).unwrap();
+		let check = |name: &CStr| {
+			let op = FsOperation::FsChdir(FsTarget::new(
+				ForeignFd::from_path(c"/").unwrap(),
+				name.to_owned(),
+				false,
+				OriginalHandle::Root,
+			));
+			sb.check_covered(&op).unwrap()[0].covered()
+		};
+		assert!(!check(c"etc"));
+		assert!(sb.current_mount_tree.lock().unwrap().get(path).is_none());
+		assert!(check(c"retry"));
+		assert!(sb.current_mount_tree.lock().unwrap().get(path).is_some());
+		assert!(!sb.last_reconcile_failed.load(Ordering::Relaxed));
+		std::fs::remove_dir(host).unwrap();
 	}
 
 	fn mountinfo_root_for(raw: &[u8], mountpoint: &[u8]) -> Option<Vec<u8>> {

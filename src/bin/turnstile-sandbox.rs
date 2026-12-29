@@ -1,9 +1,8 @@
 use std::{
-	collections::VecDeque,
 	ffi::{CStr, CString, OsStr, OsString},
 	io::{self, Write},
 	os::{
-		fd::{AsRawFd, BorrowedFd},
+		fd::BorrowedFd,
 		unix::{ffi::OsStrExt, process::CommandExt},
 	},
 	path::{Path, PathBuf},
@@ -16,18 +15,13 @@ use std::{
 use clap::Parser;
 use inotify::{EventMask, Inotify, WatchMask};
 use libturnstile::{
-	AccessRequestError, BindMountSandboxError, CommonPlaceholderData, ManagedBindMountSandbox,
-	ManagedMountPoint, ManagedPlaceholder, ManagedTreeEntry, MountAttributes, PlaceholderDirData,
-	PlaceholderFileData, PlaceholderSymlinkData, RequestContext, SandboxOptions, TracerOptions,
+	AccessRequestError, BindMountSandboxError, CheckCoveredResult, ManagedBindMountSandbox,
+	ManagedPlaceholder, ManagedTreeEntry, RequestContext, SandboxOptions, TracerOptions,
 	TurnstileTracer,
-	access::{
-		AccessRequest, Operation,
-		fs::{CreateKind, ForeignFd, FsOperation, FsTarget, OriginalHandle, RwxPermission},
-	},
+	access::{AccessRequest, Operation, fs::FsOperation},
 	fstree::FsTree,
 };
 use log::{debug, error, info};
-use smallvec::smallvec;
 
 use crate::common::ProcPidFd;
 use crate::config::Config;
@@ -130,10 +124,6 @@ struct DenialLogNode {
 struct Context {
 	/// The sandbox used for running the target command.
 	sandbox: ManagedBindMountSandbox,
-	/// We resolve currently not-allowed paths in a separate sandbox that
-	/// will have / mounted to /, except where a host path is mounted to a
-	/// different location within the sandbox.
-	path_res_sandbox: ManagedBindMountSandbox,
 	tracer: TurnstileTracer,
 	pidfd: OnceLock<ProcPidFd>,
 	should_exit: AtomicBool,
@@ -230,308 +220,12 @@ fn config_reload_thread(context: &'static Context, mut watcher: ConfigWatcher) {
 		}
 		if should_reload {
 			info!("reloading config {:?} due to changes", context.config_path);
-			if let Err(e) = load_config_into_sandboxes(context) {
+			if let Err(e) = load_config_into_sandbox(context) {
 				error!(
 					"error reloading config from {:?}: {}",
 					context.config_path, e
 				);
 			}
-		}
-	}
-}
-
-/// Stat `host_path` (no symlink following) and build a ManagedPlaceholder
-/// that mirrors that path.
-fn build_resolve_placeholder(host_path: &CStr) -> Result<ManagedPlaceholder, io::Error> {
-	let mut stat: libc::stat = unsafe { std::mem::zeroed() };
-	let res = unsafe {
-		libc::fstatat(
-			libc::AT_FDCWD,
-			host_path.as_ptr(),
-			&mut stat,
-			libc::AT_SYMLINK_NOFOLLOW,
-		)
-	};
-	if res != 0 {
-		return Err(io::Error::last_os_error());
-	}
-	let common = CommonPlaceholderData::from_stat(&stat);
-	let kind = stat.st_mode & libc::S_IFMT;
-	Ok(match kind {
-		libc::S_IFDIR => ManagedPlaceholder::Dir(PlaceholderDirData {
-			common,
-			mode: stat.st_mode,
-		}),
-		libc::S_IFLNK => {
-			let target = std::fs::read_link(OsStr::from_bytes(host_path.to_bytes()))?;
-			let target_cstr = CString::new(target.into_os_string().into_encoded_bytes())
-				.map_err(|_| io::Error::other("symlink target contains NUL byte"))?;
-			ManagedPlaceholder::Symlink(PlaceholderSymlinkData {
-				common,
-				target: target_cstr,
-			})
-		}
-		_ => ManagedPlaceholder::File(PlaceholderFileData {
-			common,
-			mode: stat.st_mode,
-			len: stat.st_size as u64,
-		}),
-	})
-}
-
-/// Walk the ancestor components of a user-supplied path (the raw
-/// `path` as passed by the app, resolved against `dfd`) on the host.
-/// For every symlink encountered we create a symlink placeholder in
-/// the sandbox that mirrors the host, and continue resolution through
-/// the symlink.
-///
-/// Anything under /proc is not followed.
-///
-/// `dfd` is the base the path resolves against (the target's dfd,
-/// already reopened in the host-mapped root); its `readlink()` gives the
-/// starting resolved path, on top of which `path` is walked one
-/// component at a time.
-///
-/// `follow_final` says whether the final (leaf) component is followed by
-/// the kernel when it is a symlink (i.e. the access was *not*
-/// `AT_SYMLINK_NOFOLLOW`).  When true, the leaf is walked just like an
-/// ancestor, so a symlink leaf (e.g. `/etc/localtime`) is mirrored and
-/// resolution continues into its target; when false, the leaf is left
-/// untouched (the mount / placeholder flow handles the symlink itself).
-/// Note that a trailing slash on `path` also forces the final component
-/// to be followed regardless of `follow_final`, since the kernel must
-/// resolve it to a directory.
-///
-/// This makes sure that an app accessing e.g. `/home/user1/file` (where
-/// `/home/user1` is a host symlink to `/home/user2`) sees the same
-/// symlink inside the sandbox, with the underlying placeholder / mount
-/// living at `/home/user2/file`.
-fn create_symlinks_for_user_path(
-	sandbox: &ManagedBindMountSandbox,
-	dfd: &ForeignFd,
-	path: &CStr,
-	follow_final: bool,
-) -> Result<(), io::Error> {
-	// Seed the resolved prefix with the dfd's canonical (symlink-free)
-	// path.  Root becomes empty so candidates below are built as
-	// "/comp"; a non-root path keeps no trailing slash.
-	let dfd_path = dfd.readlink()?.into_encoded_bytes();
-	if !dfd_path.starts_with(b"/") {
-		return Ok(());
-	}
-	debug!(
-		"create_symlinks_for_user_path: dfd={:?} path={:?}",
-		OsStr::from_bytes(&dfd_path),
-		path
-	);
-	let mut resolved: Vec<u8> = if dfd_path == b"/" {
-		Vec::new()
-	} else {
-		dfd_path
-	};
-	// Walk the components of `path`.  Ancestor components are always
-	// followed; the final (leaf) component is only walked when
-	// `follow_final` is set, otherwise it is left untouched (handled by
-	// the mount / placeholder flow).
-	let path_comps: Vec<&[u8]> = path
-		.to_bytes()
-		.split(|&b| b == b'/')
-		.filter(|c| !c.is_empty())
-		.collect();
-	if path_comps.is_empty() {
-		// Empty path (AT_EMPTY_PATH): the dfd itself is the target.
-		return Ok(());
-	}
-	// A trailing slash forces the kernel to follow the final component
-	// (it must resolve to a directory) even when AT_SYMLINK_NOFOLLOW /
-	// O_NOFOLLOW was requested.  In that case the leaf behaves like an
-	// intermediate component and must be mirrored too.
-	let follow_final = follow_final || path.to_bytes().ends_with(b"/");
-	let walk_upto = if follow_final {
-		path_comps.len()
-	} else {
-		path_comps.len() - 1
-	};
-	let mut remaining: VecDeque<Vec<u8>> =
-		path_comps[..walk_upto].iter().map(|c| c.to_vec()).collect();
-	let mut iters = 0;
-	while let Some(comp) = remaining.pop_front() {
-		iters += 1;
-		if iters > 256 {
-			return Err(io::Error::from_raw_os_error(libc::ELOOP));
-		}
-		if comp == b"." {
-			continue;
-		}
-		if comp == b".." {
-			// Pop the last component off `resolved`. This way of handling
-			// .. is safe because none of the components of `resolved` are
-			// symlinks.
-			if let Some(p) = resolved.iter().rposition(|&b| b == b'/') {
-				resolved.truncate(p);
-			}
-			continue;
-		}
-		let mut candidate = resolved.clone();
-		candidate.push(b'/');
-		candidate.extend_from_slice(&comp);
-		let candidate_c = CString::new(candidate.clone())
-			.map_err(|_| io::Error::other("NUL byte in path component"))?;
-		let mut stat: libc::stat = unsafe { std::mem::zeroed() };
-		let res = unsafe {
-			libc::fstatat(
-				libc::AT_FDCWD,
-				candidate_c.as_ptr(),
-				&mut stat,
-				libc::AT_SYMLINK_NOFOLLOW,
-			)
-		};
-		if res != 0 {
-			let err = io::Error::last_os_error();
-			// A missing trailing component (nothing left to resolve) is
-			// fine: e.g. the leaf of an `O_CREAT` open doesn't exist yet,
-			// and there are no further symlinks to mirror.  A missing
-			// component with more still to walk is a genuinely unresolvable
-			// path.
-			if err.kind() == io::ErrorKind::NotFound && remaining.is_empty() {
-				return Ok(());
-			}
-			return Err(err);
-		}
-		let kind = stat.st_mode & libc::S_IFMT;
-		if kind == libc::S_IFLNK {
-			let target = std::fs::read_link(OsStr::from_bytes(&candidate))?;
-			let target_bytes = target.into_os_string().into_encoded_bytes();
-			let target_cstr = CString::new(target_bytes.clone())
-				.map_err(|_| io::Error::other("symlink target contains NUL byte"))?;
-			debug!(
-				"{:?} symlinks to {:?}",
-				OsStr::from_bytes(&candidate),
-				target_cstr
-			);
-			// Don't do anything if the symlink is already covered by a
-			// mount or created as a placeholder,
-			let covered = check_covered_or_placeholder(sandbox, &candidate_c, false, false, true)
-				.map(|(covered, _)| covered)
-				.unwrap_or(false);
-			if !covered {
-				let placeholder = ManagedPlaceholder::Symlink(PlaceholderSymlinkData {
-					common: CommonPlaceholderData::from_stat(&stat),
-					target: target_cstr,
-				});
-				sandbox
-					.add_or_update_placeholder(OsStr::from_bytes(&candidate), placeholder)
-					.map_err(io::Error::other)?;
-			}
-			if target_bytes.starts_with(b"/") {
-				resolved.clear();
-			}
-			let target_comps: Vec<Vec<u8>> = target_bytes
-				.split(|&b| b == b'/')
-				.filter(|c| !c.is_empty())
-				.map(|c| c.to_vec())
-				.collect();
-			for c in target_comps.into_iter().rev() {
-				remaining.push_front(c);
-			}
-		} else {
-			debug!("walked to {:?}", OsStr::from_bytes(&candidate));
-			resolved = candidate;
-			if resolved.starts_with(b"/proc/") || resolved == b"/proc" {
-				// Don't walk anything under /proc.  We can't
-				// reasonably recreate things like /proc/self or
-				// /proc/*/fd/*.  This should not be necessary anyway
-				// if the policy has /proc mounted whole.
-				debug!(
-					"create_symlinks_for_user_path: stopping at {:?}",
-					OsStr::from_bytes(&resolved)
-				);
-				return Ok(());
-			}
-		}
-	}
-	Ok(())
-}
-
-/// Determine whether `abspath` is already covered for an access.
-///
-/// A path is covered if it sits under a mount that already grants the
-/// required access (`need_write` / `need_exec`).  Additionally, when
-/// `resolve_only` is true, a path that merely has a placeholder is also
-/// considered covered.
-///
-/// Returns `(covered, existing_mount)`, same as
-/// [`ManagedBindMountSandbox::check_covered`].  When the placeholder
-/// lookup errors it is logged and the mount-only result is returned.
-fn check_covered_or_placeholder(
-	sandbox: &ManagedBindMountSandbox,
-	abspath: &CStr,
-	need_write: bool,
-	need_exec: bool,
-	resolve_only: bool,
-) -> Result<(bool, Option<ManagedMountPoint>), BindMountSandboxError> {
-	assert!(!resolve_only || (!need_write && !need_exec));
-	let cover = sandbox.check_covered(abspath, need_write, need_exec);
-	if matches!(cover, Ok((true, _))) || !resolve_only {
-		return cover;
-	}
-	match sandbox.has_placeholder(abspath) {
-		Ok(true) => Ok((true, None)),
-		Ok(false) => cover,
-		Err(e) => {
-			debug!(
-				"error checking if {:?} is covered by placeholder: {}",
-				abspath, e
-			);
-			cover
-		}
-	}
-}
-
-/// Permissive-mode "inherit access down": after granting `attrs` at a
-/// path, upgrade every existing descendant mount so that it is at least
-/// as permissive. For example, if a ro mount is created on a subpath
-/// earlier due to read, but then a write is attempted on its parent, a
-/// reasonable policy would just grant read-write on the parent.
-fn inherit_attrs_to_descendants(
-	sandbox: &ManagedBindMountSandbox,
-	abspath: &CStr,
-	attrs: MountAttributes,
-) {
-	if attrs.readonly && attrs.noexec {
-		// Nothing more permissive than the default to propagate.
-		return;
-	}
-	let descendants = match sandbox.mounts_under(abspath) {
-		Ok(d) => d,
-		Err(e) => {
-			debug!("could not list mounts under {:?}: {}", abspath, e);
-			return;
-		}
-	};
-	for (sandbox_path, mut mp) in descendants {
-		let mut changed = false;
-		if !attrs.readonly && mp.attrs.readonly {
-			mp.attrs.readonly = false;
-			changed = true;
-		}
-		if !attrs.noexec && mp.attrs.noexec {
-			mp.attrs.noexec = false;
-			changed = true;
-		}
-		if !changed {
-			continue;
-		}
-		if let Err(e) = sandbox.add_or_update_mount(&sandbox_path, mp) {
-			error!(
-				"error inheriting access to descendant mount {:?}: {}",
-				sandbox_path, e
-			);
-		} else {
-			debug!(
-				"inherited access down to descendant mount {:?}",
-				sandbox_path
-			);
 		}
 	}
 }
@@ -591,10 +285,8 @@ fn create_missing_redirect_target(sandbox_path: &OsStr, host_path: &CStr) -> io:
 	Ok(())
 }
 
-/// (Re)load the user config file referenced by `context.config_path` and apply it to the sandbox
-/// and the path resolution sandbox, replacing the current mount/placeholder set.  Used both at
-/// startup and when a prompter requests a config reload.
-fn load_config_into_sandboxes(context: &Context) -> Result<(), Box<dyn std::error::Error>> {
+/// Replace the sandbox policy on startup or config reload.
+fn load_config_into_sandbox(context: &Context) -> Result<(), Box<dyn std::error::Error>> {
 	let cfg = Config::load(&context.config_path)?;
 	let resolved_entries = cfg.parse_entries()?;
 	if resolved_entries.is_empty() {
@@ -628,52 +320,21 @@ fn load_config_into_sandboxes(context: &Context) -> Result<(), Box<dyn std::erro
 		}
 		let entry = match (&e.mount, &e.placeholder_host_path) {
 			(Some(m), _) => ManagedTreeEntry::BindMount(m.clone()),
-			(None, Some(ph)) => ManagedTreeEntry::Placeholder(build_resolve_placeholder(ph)?),
+			(None, Some(ph)) => {
+				ManagedTreeEntry::Placeholder(ManagedPlaceholder::from_host_path(ph)?)
+			}
 			// Ignore-only rule: nothing to add to the mount tree.
 			(None, None) => continue,
 		};
 		entries.push((e.sandbox_path.as_os_str(), entry));
 	}
 	let mut ignore_paths_lock = context.ignore_paths.lock().unwrap();
-	let mut path_res_entries: Vec<(&OsStr, ManagedTreeEntry)> = Vec::new();
-	path_res_entries.push((
-		OsStr::new("/"),
-		ManagedTreeEntry::BindMount(ManagedMountPoint {
-			host_path: CString::new("/").unwrap(),
-			attrs: MountAttributes {
-				readonly: true,
-				noexec: true,
-			},
-		}),
-	));
-	for (sb_path, ent) in &entries {
-		match ent {
-			ManagedTreeEntry::BindMount(ManagedMountPoint { host_path, .. }) => {
-				if host_path.to_bytes() != sb_path.as_bytes() {
-					path_res_entries.push((
-						sb_path,
-						ManagedTreeEntry::BindMount(ManagedMountPoint {
-							host_path: host_path.clone(),
-							attrs: MountAttributes::rwx(),
-						}),
-					));
-				}
-			}
-			ManagedTreeEntry::Placeholder(_) => {}
-		}
-	}
 	fn print_errs(errs: &[(OsString, BindMountSandboxError)]) {
 		for (path, err) in errs {
 			error!("  {:?}: {}", path, err);
 		}
 	}
-	let mut errs = context.path_res_sandbox.update_from_list(path_res_entries);
-	if !errs.is_empty() {
-		error!("errors applying config to path resolution sandbox:");
-		print_errs(&errs);
-		return Err(Box::new(errs.swap_remove(0).1));
-	}
-	errs = context.sandbox.update_from_list(entries);
+	let mut errs = context.sandbox.update_from_list(entries);
 	if !errs.is_empty() {
 		error!("errors applying config to sandbox:");
 		print_errs(&errs);
@@ -692,7 +353,7 @@ fn prompt_for_request(
 	program: &str,
 	req_ctx: &mut RequestContext,
 	access_request: &AccessRequest,
-	rwx_permissions: Vec<RwxPermission>,
+	checks: &[CheckCoveredResult],
 ) -> Option<PrompterResponse> {
 	let pid = req_ctx.pid();
 	let request_comm = req_ctx
@@ -723,9 +384,9 @@ fn prompt_for_request(
 		sandbox_cmd: context.sandbox_cmd.clone(),
 		request_pid: pid as u32,
 		request_comm,
-		access_request: access_request.clone(),
+		access_request,
 		pidfd,
-		rwx_permissions,
+		rwx_permissions: checks.iter().map(Into::into).collect(),
 		config_path: context.config_path.to_string_lossy().into_owned(),
 	};
 	let pass_fd = (proc_fd >= 0).then(|| unsafe { BorrowedFd::borrow_raw(proc_fd) });
@@ -753,124 +414,52 @@ fn prompt_for_request(
 	response
 }
 
-/// Trim a trailing "/." from a path (the only non-canonical form a
-/// realpath-derived path can take, produced when the syscall's path
-/// ended in "/", "/." or "/..").  Keeps "/" if trimming would empty the
-/// path.  The sandbox mount tree rejects "." path components, so any
-/// prompter-supplied path is run through this first.
-fn trim_trailing_dot(path: &[u8]) -> &[u8] {
-	match path.strip_suffix(b"/.") {
-		Some(b"") => b"/",
-		Some(stripped) => stripped,
-		None => path,
-	}
-}
-
-/// Apply the side effects requested by a [`PrompterResponse`]: an
-/// optional config reload, added mounts and placeholders, and the
-/// symlink-mirroring / descendant-widening conveniences.  The
-/// syscall-level decision in `response.action` is handled by the caller.
-fn apply_prompter_response(context: &Context, response: &PrompterResponse, t_local: &FsTarget) {
+fn apply_prompter_response(
+	context: &Context,
+	response: &PrompterResponse,
+	op: &FsOperation,
+	checks: &[CheckCoveredResult],
+) -> Result<(), Box<dyn std::error::Error>> {
+	let sandbox = &context.sandbox;
+	let mut mapping_changed = response.reload_config;
 	if response.reload_config {
-		match load_config_into_sandboxes(context) {
-			Ok(()) => debug!("prompter: reloaded config from {:?}", context.config_path),
-			Err(e) => error!("prompter: error reloading config: {}", e),
-		}
+		load_config_into_sandbox(context)?;
 	}
-
 	for m in &response.add_mounts {
-		let mount_bytes = trim_trailing_dot(m.mount_point.as_bytes());
-		debug!(
-			"prompter: adding mount at {:?} -> {:?} (ro={}, noexec={})",
-			m.mount_point, m.mount.host_path, m.mount.attrs.readonly, m.mount.attrs.noexec
-		);
-		match context
-			.sandbox
-			.add_or_update_mount(OsStr::from_bytes(mount_bytes), m.mount.clone())
-		{
-			Ok(()) => {
-				if response.auto_widen_descendant_permissions {
-					match CString::new(mount_bytes.to_vec()) {
-						Ok(c) => inherit_attrs_to_descendants(&context.sandbox, &c, m.mount.attrs),
-						Err(_) => error!(
-							"prompter: mount point {:?} contains a NUL byte",
-							m.mount_point
-						),
-					}
-				}
-			}
-			Err(e) => error!("prompter: error adding mount at {:?}: {}", m.mount_point, e),
+		let path = OsStr::new(&m.mount_point);
+		mapping_changed |= path.as_bytes() != m.mount.host_path.as_bytes();
+		sandbox.add_or_update_mount(path, m.mount.clone())?;
+		if response.auto_widen_descendant_permissions {
+			sandbox.widen_descendant_permissions(path, m.mount.attrs)?;
 		}
 	}
-
 	for p in &response.add_placeholders {
-		let path_bytes = trim_trailing_dot(p.path.as_bytes());
-		// `match_host` and an explicit placeholder are mutually
-		// exclusive; exactly one must be provided.
+		let path = OsStr::new(&p.path);
 		let placeholder = match (p.match_host, &p.placeholder) {
-			(true, Some(_)) => {
-				error!(
-					"prompter: placeholder add for {:?} sets both match_host and an explicit \
-					 placeholder; skipping",
-					p.path
-				);
-				continue;
-			}
-			(false, None) => {
-				error!(
-					"prompter: placeholder add for {:?} sets neither match_host nor an explicit \
-					 placeholder; skipping",
-					p.path
-				);
-				continue;
-			}
-			(true, None) => {
-				let host_path = match CString::new(path_bytes.to_vec()) {
-					Ok(c) => c,
-					Err(_) => {
-						error!(
-							"prompter: placeholder path {:?} contains a NUL byte",
-							p.path
-						);
-						continue;
-					}
-				};
-				match build_resolve_placeholder(&host_path) {
-					Ok(ph) => ph,
-					Err(e) => {
-						error!(
-							"prompter: error building match_host placeholder for {:?}: {}",
-							p.path, e
-						);
-						continue;
-					}
-				}
-			}
+			(true, None) => match checks.iter().find(|c| c.sandbox_path == path) {
+				Some(c) => c.to_placeholder()?,
+				None => ManagedPlaceholder::from_host_path(&CString::new(path.as_bytes())?)?,
+			},
 			(false, Some(ph)) => ph.clone(),
+			_ => {
+				return Err(
+					format!("expected either match_host or a placeholder for {:?}", path).into(),
+				);
+			}
 		};
-		debug!(
-			"prompter: adding placeholder at {:?}: {:?}",
-			p.path, placeholder
-		);
-		if let Err(e) = context
-			.sandbox
-			.add_or_update_placeholder(OsStr::from_bytes(path_bytes), placeholder)
-		{
-			error!("prompter: error adding placeholder at {:?}: {}", p.path, e);
-		}
+		mapping_changed |= matches!(placeholder, ManagedPlaceholder::Symlink(_));
+		sandbox.add_or_update_placeholder(path, placeholder)?;
 	}
-
 	if response.auto_add_symlinks {
-		debug!("prompter: auto-adding symlinks for requested path");
-		if let Err(e) = create_symlinks_for_user_path(
-			&context.sandbox,
-			t_local.dfd(),
-			t_local.path(),
-			!t_local.no_follow(),
-		) {
-			debug!("prompter: could not mirror symlinks: {}", e);
+		// A new redirect can change the remaining hops. Never copy links
+		// from an obsolete mapping, or ask the prompter a second time.
+		if mapping_changed {
+			sandbox.add_missing_symlinks(&sandbox.check_covered(op)?)?;
+		} else {
+			sandbox.add_missing_symlinks(checks)?;
 		}
 	}
+	Ok(())
 }
 
 fn has_inode_permission(
@@ -897,6 +486,115 @@ fn has_inode_permission(
 		&& (!need_exec || permissions & 0o1 != 0)
 }
 
+enum Decision {
+	Allow,
+	Deny(i32),
+	/// Leave the request to the kernel without proxying it.
+	PassThrough,
+}
+
+fn decide_request(
+	context: &Context,
+	request: &AccessRequest,
+	req_ctx: &mut RequestContext,
+	denials: &mut FsTree<DenialLogNode>,
+	uid: libc::uid_t,
+	gid: libc::gid_t,
+) -> Result<Decision, Box<dyn std::error::Error>> {
+	let Operation::FsOperation(op) = request.operation() else {
+		return Ok(Decision::Allow);
+	};
+	let mut checks = match context.sandbox.check_covered(op) {
+		Ok(checks) => checks,
+		Err(e) => {
+			match e.kind() {
+				io::ErrorKind::NotFound
+				| io::ErrorKind::PermissionDenied
+				| io::ErrorKind::NotADirectory => debug!("cannot resolve {op}: {e}"),
+				_ if e.raw_os_error() == Some(libc::ELOOP) => debug!("cannot resolve {op}: {e}"),
+				_ => error!("error resolving {op}: {e}"),
+			}
+			return Ok(Decision::PassThrough);
+		}
+	};
+	if req_ctx.still_valid().ok() != Some(true) {
+		return Ok(Decision::PassThrough);
+	}
+	// Never grant the entire host root for a request on the sandbox root.
+	checks.retain(|c| c.sandbox_path != "/");
+	if checks.iter().all(CheckCoveredResult::covered) {
+		return Ok(Decision::Allow);
+	}
+	for c in checks.iter().filter(|c| !c.target_covered()) {
+		if path_is_ignored(
+			&context.ignore_paths.lock().unwrap(),
+			c.requested_path().as_os_str().as_bytes(),
+		) {
+			debug!("ignored path {:?}", c.requested_path());
+			return Ok(Decision::PassThrough);
+		}
+		info!(
+			"{}[{}] need fs permission {}{}{} on {:?}",
+			req_ctx
+				.comm()
+				.unwrap_or_else(|_| OsString::from("???"))
+				.to_string_lossy(),
+			req_ctx.pid(),
+			if c.need_read { "r" } else { "-" },
+			if c.need_write { "w" } else { "-" },
+			if c.need_exec { "x" } else { "-" },
+			c.sandbox_path
+		);
+		let d = denials.get_mut_or_insert(&c.sandbox_path, DenialLogNode::default);
+		d.need_read |= c.need_read;
+		d.need_write |= c.need_write;
+		d.need_exec |= c.need_exec;
+		if context.prompter.is_some()
+			&& !matches!(op, FsOperation::FsChmod(_))
+			&& c.opaque_suffix.is_none()
+			&& let Some(host) = &c.host_source
+			&& let Ok(st) = host
+				.fd
+				.statx(libc::STATX_UID | libc::STATX_GID | libc::STATX_MODE)
+			&& !has_inode_permission(&st, uid, gid, c.need_read, c.need_write, c.need_exec)
+		{
+			debug!(
+				"insufficient inode permissions for {:?}; not prompting",
+				c.sandbox_path
+			);
+			return Ok(Decision::PassThrough);
+		}
+	}
+
+	if context.permissive {
+		context.sandbox.grant_access(&checks)?;
+		for c in checks
+			.iter()
+			.filter(|c| !c.target_covered() && !c.resolve_only())
+		{
+			context
+				.sandbox
+				.widen_descendant_permissions(&c.sandbox_path, c.grant_attrs())?;
+		}
+	} else if let Some(program) = &context.prompter {
+		let Some(response) = prompt_for_request(context, program, req_ctx, request, &checks) else {
+			return Ok(Decision::Deny(libc::EPERM));
+		};
+		if req_ctx.still_valid().ok() != Some(true) {
+			return Ok(Decision::PassThrough);
+		}
+		apply_prompter_response(context, &response, op, &checks)?;
+		if let Action::SendError(errno) = response.action {
+			return Ok(Decision::Deny(errno));
+		}
+	} else if checks.iter().all(CheckCoveredResult::target_covered) {
+		context.sandbox.add_missing_symlinks(&checks)?;
+	} else {
+		return Ok(Decision::Deny(libc::EPERM));
+	}
+	Ok(Decision::Allow)
+}
+
 fn tracing_thread(context: &'static Context) {
 	if let Err(e) = context.tracer.receive_notify_fd() {
 		error!("error receiving notify fd: {}", e);
@@ -905,13 +603,6 @@ fn tracing_thread(context: &'static Context) {
 	let uid = unsafe { libc::getuid() };
 	let gid = unsafe { libc::getgid() };
 	let mut denials = FsTree::<DenialLogNode>::new();
-	let resolve_sandbox_root = match context.path_res_sandbox.root_in_sandbox() {
-		Ok(fd) => fd,
-		Err(e) => {
-			error!("error getting root in path resolution sandbox: {}", e);
-			std::process::exit(1);
-		}
-	};
 	loop {
 		if context
 			.should_exit
@@ -922,523 +613,20 @@ fn tracing_thread(context: &'static Context) {
 		match context.tracer.yield_request() {
 			Ok(Some((request, mut req_ctx))) => {
 				debug!("got request: {:?}", request);
-				let mut send_eperm = false;
-				// Set to the errno the prompter asked us to fail the
-				// syscall with, if any.
-				let mut send_errno: Option<i32> = None;
-				// Set once we have prompted for this syscall, so we do not
-				// prompt again for its remaining permissions.
-				let mut prompted = false;
-				// Set when we cannot evaluate the request at all (e.g.
-				// request is for an anonymous pipe or socket)
-				let mut force_continue = false;
-				let mut is_proc = false;
-				match request.operation() {
-					Operation::FsOperation(fsop) => {
-						let mut rwxps = fsop.as_rwx_permissions();
-						if req_ctx.still_valid().ok() != Some(true) {
-							debug!("request is no longer valid");
-							continue;
-						}
-						// Catch usage of things inside /proc, and just
-						// request permission on the entire /proc.
-						//
-						// If we miss anything (e.g. if the sandbox sets
-						// up a symlink pointing to within /proc), this is
-						// not a security concern, but does mean that a
-						// request to /proc might not get reported.
-						//
-						// TODO: once we fix the pathwalk, we can just
-						// check for /proc special links while doing the
-						// pathwalk, and not have to do this.
-						if rwxps.iter().all(|rwxp| {
-							let mut lby =
-								if rwxp.target.get_original_handle() != OriginalHandle::Root {
-									let Ok(l) = rwxp.target.dfd().readlink() else {
-										return false;
-									};
-									if l.as_bytes().first() != Some(&b'/') {
-										return false;
-									}
-									l.into_encoded_bytes()
-								} else {
-									Vec::from(b"/")
-								};
-							lby.push(b'/');
-							lby.extend_from_slice(rwxp.target.path().to_bytes());
-							let mut components_iter =
-								lby.split(|c| c == &b'/').filter(|c| !c.is_empty());
-							components_iter.next() == Some(b"proc")
-								&& components_iter.next().is_some()
-						}) {
-							is_proc = true;
-							debug!(
-								"Requested access within /proc, treating as access on /proc instead."
-							);
-							let mut chdir = false;
-							let mut write = false;
-							let mut exec = false;
-							for rwxp in &rwxps {
-								chdir |= rwxp.chdir;
-								write |= rwxp.write;
-								exec |= rwxp.exec;
-							}
-							rwxps = smallvec![RwxPermission {
-								chdir,
-								// We're accessing files inside /proc, so
-								// we always need read on /proc even if
-								// it's a metadata request
-								read: true,
-								write,
-								exec,
-								metadata_read: false,
-								is_dir_op: false,
-								target: FsTarget::new(
-									resolve_sandbox_root.clone(),
-									c"proc/".to_owned(),
-									false,
-									OriginalHandle::Root
-								)
-							}];
-						}
-
-						for rwxp in &rwxps {
-							macro_rules! check_req_valid {
-								() => {
-									if req_ctx.still_valid().ok() != Some(true) {
-										debug!("request is no longer valid");
-										break;
-									}
-								};
-							}
-
-							let mut need_read = rwxp.read;
-							let mut need_write = rwxp.write;
-							let need_exec = rwxp.exec;
-							let mut resolve_only =
-								!need_read && !need_write && !need_exec && !rwxp.chdir;
-							let mut create_existing = false;
-
-							// This is the FsTarget re-opened in the path resolution sandbox (which
-							// is not the host).  The path resolution sandbox is allowed read-access
-							// on everything, but still has any redirects applied.  Note that a
-							// FsTarget only holds a fd on the dfd of the syscall, and for create
-							// operations this may still point to a non-existent target.
-							let t_pres = match rwxp.target.in_root(resolve_sandbox_root.as_raw_fd())
-							{
-								Ok(t) => t,
-								Err(e) => {
-									check_req_valid!();
-									match e.kind() {
-										io::ErrorKind::NotFound
-										| io::ErrorKind::PermissionDenied => {
-											debug!(
-												"error reopening target dfd in real root for {}: {}",
-												rwxp, e
-											);
-										}
-										_ => {
-											error!(
-												"error reopening target dfd in real root for {}: {}",
-												rwxp, e
-											);
-										}
-									}
-									debug!("Will not evaluate request");
-									force_continue = true;
-									break;
-								}
-							};
-
-							// For a create-like operation, if the target entry itself already
-							// exists, we can sometimes let the request continue as-is without
-							// requesting additional permission at this stage.  For example, some
-							// applications may try to "mkdir" a path which it nevertheless does not
-							// need complete write access to, such as ~/.config.  Even when write
-							// access is required on the entity, such as open() with O_CREAT |
-							// O_RDWR, it does not need permission on the parent directory.
-							if rwxp.is_dir_op
-								&& matches!(fsop, FsOperation::FsOpen(_) | FsOperation::FsCreate(_))
-								&& let Ok(_) = t_pres.open_target()
-							{
-								create_existing = true;
-								if let FsOperation::FsCreate(creatop) = fsop
-									&& creatop.kind == CreateKind::Directory
-								{
-									// For mkdir specifically, because it can only return EEXIST in
-									// this case, we don't even need read permission.
-									resolve_only = true;
-									need_read = false;
-									need_write = false;
-								} else if let FsOperation::FsOpen(openop) = fsop
-									&& !openop.need_write
-								{
-									need_write = false;
-								}
-							}
-
-							let target_fd = if rwxp.is_dir_op && !create_existing {
-								t_pres.open_target_dir().map(|x| x.0)
-							} else {
-								t_pres.open_target()
-							};
-							check_req_valid!();
-							if let Err(e) = target_fd {
-								match e.kind() {
-									io::ErrorKind::NotFound => {
-										debug!("target not found for {}: {}", rwxp, e);
-									}
-									io::ErrorKind::PermissionDenied => {
-										debug!(
-											"permission denied opening target for {}: {}",
-											rwxp, e
-										);
-									}
-									io::ErrorKind::NotADirectory => {
-										debug!("ENOTDIR opening target for {}: {}", rwxp, e);
-									}
-									_ if e.raw_os_error() == Some(libc::ELOOP) => {
-										debug!("ELOOP opening target for {}: {}", rwxp, e);
-									}
-									_ => {
-										error!("error opening target for {}: {}", rwxp, e);
-									}
-								}
-								break;
-							}
-							let target_fd = target_fd.unwrap();
-							let sandbox_abspath = match target_fd.readlink() {
-								Ok(path) => {
-									let mut bytes = path.into_encoded_bytes();
-									bytes.push(b'\0');
-									CString::from_vec_with_nul(bytes).unwrap()
-								}
-								Err(e) => {
-									check_req_valid!();
-									error!("error reading link for {}: {}", rwxp, e);
-									break;
-								}
-							};
-							if !sandbox_abspath.as_bytes().starts_with(b"/") {
-								check_req_valid!();
-								// might be sockets etc
-								debug!(
-									"{} resolved to non-absolute path {:?}",
-									rwxp, sandbox_abspath
-								);
-								break;
-							}
-							if sandbox_abspath.as_bytes() == b"/" {
-								debug!("skipping /");
-								continue;
-							}
-							let mut add_symlinks = false;
-							let mut add_placeholder = false;
-							let mut add_mount = false;
-							// We consider a request covered if either it is under a
-							// mount with sufficient permissions, or if it is a
-							// resolve-only request and the path is covered by a
-							// placeholder.
-							//
-							// TODO: this currently only cares about the absolute path of the
-							// target, but really if the sandboxed program used a symlink to reach
-							// the target, we should enforce that that symlink has to be covered too
-							// (either with a mount or placeholder).  Currently we auto-creates it.
-							//
-							// Probably we should just get rid of create_symlinks_for_user_path, and
-							// create a method on BindMountSandbox that's like a more complete
-							// version of "check_covered" / "has_placeholder" that replicates the
-							// path resolution logic to get the last "uncovered" target (either the
-							// symlink, its target, or its target's target, etc until we get the
-							// final one), and returns
-							// enum {
-							//   CoveredBy(ManagedTreeEntry),
-							//   MissingSymlink(OsString),
-							//   MissingTarget(OsString),
-							// }
-							// it then needs to be passed the original sandbox path, and no_follow: bool
-							// or maybe just takes the FsTarget
-							let cover = check_covered_or_placeholder(
-								&context.sandbox,
-								&sandbox_abspath,
-								need_write,
-								need_exec,
-								resolve_only,
-							);
-							match cover.as_ref().map(|x| x.0) {
-								Ok(true) => {
-									debug!(
-										"{}[{}] is covered for {}{}{} on {}",
-										req_ctx
-											.comm()
-											.unwrap_or_else(|_| OsString::from("???"))
-											.to_string_lossy(),
-										req_ctx.pid(),
-										if need_read || rwxp.chdir { "r" } else { "-" },
-										if need_write { "w" } else { "-" },
-										if need_exec { "x" } else { "-" },
-										t_pres,
-									);
-									add_symlinks = true;
-								}
-								Ok(false) => {
-									check_req_valid!();
-									// If the target is, or sits under, a path configured with
-									// `ignore: true`, don't do anything.  For on-directory
-									// operations like create, we match on the full target path
-									// including the leaf to be created, so that ignore rules can be
-									// specific to target files.
-									let ignore_paths = context.ignore_paths.lock().unwrap();
-									let ignored =
-										path_is_ignored(&ignore_paths, sandbox_abspath.as_bytes());
-									drop(ignore_paths);
-									if ignored {
-										debug!(
-											"{} not covered but under an ignored path; \
-											 passing through",
-											rwxp
-										);
-										force_continue = true;
-										break;
-									}
-									info!(
-										"{}[{}] need fs permission {}{}{} on {}",
-										req_ctx
-											.comm()
-											.unwrap_or_else(|_| OsString::from("???"))
-											.to_string_lossy(),
-										req_ctx.pid(),
-										if need_read || rwxp.chdir { "r" } else { "-" },
-										if need_write { "w" } else { "-" },
-										if need_exec { "x" } else { "-" },
-										t_pres,
-									);
-									let d = denials.get_mut_or_insert(
-										OsStr::from_bytes(sandbox_abspath.as_bytes()),
-										DenialLogNode::default,
-									);
-									d.need_read |= need_read || rwxp.chdir;
-									d.need_write |= need_write;
-									d.need_exec |= need_exec;
-									if context.permissive {
-										add_symlinks = true;
-										if !resolve_only {
-											add_mount = true;
-										} else {
-											add_placeholder = true;
-										}
-									} else if let Some(program) = &context.prompter {
-										// First, don't prompt if we don't have the
-										// requested inode access anyway on the file.
-										if !matches!(fsop, FsOperation::FsChmod(_))
-											&& !is_proc && let Ok(statx) = target_fd.statx(
-											libc::STATX_UID | libc::STATX_GID | libc::STATX_MODE,
-										) && !has_inode_permission(
-											&statx, uid, gid, need_read, need_write, need_exec,
-										) {
-											force_continue = true;
-											debug!(
-												"{}[{}] target {} does not have the requested inode permissions; \
-												 not prompting",
-												req_ctx
-													.comm()
-													.unwrap_or_else(|_| OsString::from("???"))
-													.to_string_lossy(),
-												req_ctx.pid(),
-												t_pres,
-											);
-											break;
-										}
-										// Ask the prompter what to do.  We prompt at
-										// most once per syscall, sending all of its
-										// rwx permissions; the mounts / placeholders
-										// the prompter adds may then also cover the
-										// remaining permissions of this same syscall.
-										if !prompted {
-											prompted = true;
-											// Reopen every target in the pathres sandbox so the
-											// prompter receives canonical host realpaths.  The
-											// in-sandbox targets often don't resolve yet (e.g. a
-											// not-yet-created dir, or a path whose parent is not
-											// materialised in the sandbox) and would serialize as
-											// invalid, unresolved paths.
-											let resolved_rwxps: Vec<RwxPermission> = rwxps
-												.iter()
-												.map(|p| {
-													let mut p = p.clone();
-													match p
-														.target
-														.in_root(resolve_sandbox_root.as_raw_fd())
-													{
-														Ok(t) => p.target = t,
-														Err(e) => debug!(
-															"could not resolve {} in real \
-															 root for prompter: {}",
-															p, e
-														),
-													}
-													p
-												})
-												.collect();
-											match prompt_for_request(
-												context,
-												program,
-												&mut req_ctx,
-												&request,
-												resolved_rwxps,
-											) {
-												Some(response) => {
-													apply_prompter_response(
-														context, &response, &t_pres,
-													);
-													match response.action {
-														// Allow the syscall; the
-														// applied mounts /
-														// placeholders provide the
-														// granted access.
-														Action::Continue(_) => {}
-														Action::SendError(errno) => {
-															send_errno = Some(errno);
-															break;
-														}
-													}
-												}
-												None => {
-													// Prompter failed; fail the
-													// syscall safely with EPERM.
-													send_eperm = true;
-													break;
-												}
-											}
-										}
-									} else {
-										// Not covered and neither permissive nor a
-										// prompter is configured - send an EPERM so
-										// the process doesn't get ENOENT or EROFS
-										// instead.  (This denial is not for
-										// security).  Also, don't add symlinks to
-										// avoid exposing symlink data which the user
-										// does not intend to expose.
-										send_eperm = true;
-									}
-								}
-								Err(e) => {
-									check_req_valid!();
-									error!("error checking if {} is covered: {}", rwxp, e);
-								}
-							}
-							if add_symlinks {
-								// Mirror any host symlinks in the path's
-								// ancestors so the original (pre-resolution)
-								// path the app used keeps working inside the
-								// sandbox.
-								if let Err(e) = create_symlinks_for_user_path(
-									&context.sandbox,
-									t_pres.dfd(),
-									t_pres.path(),
-									!t_pres.no_follow(),
-								) {
-									debug!("could not mirror symlinks for {}: {}", rwxp, e);
-								}
-							}
-							if add_placeholder {
-								// Resolve-only access (e.g.  realpath / readlink on intermediate path
-								// components, stat-only lookup).  No permission to grant, but we do need to
-								// make the path resolvable inside the sandbox by mirroring the host entry's
-								// type as a placeholder.
-								let ph = match build_resolve_placeholder(&sandbox_abspath) {
-									Ok(ph) => ph,
-									Err(e) => {
-										debug!(
-											"could not build resolve placeholder for {:?}: {}",
-											sandbox_abspath, e
-										);
-										continue;
-									}
-								};
-								if let Err(e) = context.sandbox.add_or_update_placeholder(
-									OsStr::from_bytes(sandbox_abspath.as_bytes()),
-									ph,
-								) {
-									error!(
-										"error adding resolve placeholder for {:?}: {}",
-										sandbox_abspath, e
-									);
-								} else {
-									debug!("added resolve placeholder for {:?}", sandbox_abspath);
-								}
-							}
-							if add_mount {
-								// `cover.1` is the deepest mount that is an
-								// ancestor-or-self of `abspath` (or None).  In
-								// permissive mode the sandbox mirrors the host
-								// 1:1, so a mount whose host_path == abspath is
-								// the exact mount at this path; anything else is
-								// an ancestor.
-								let covering = cover.unwrap().1;
-								let exact = covering
-									.as_ref()
-									.filter(|mp| mp.host_path == sandbox_abspath)
-									.cloned();
-								let ancestor =
-									covering.filter(|mp| mp.host_path != sandbox_abspath);
-								let mut mp = exact.unwrap_or_else(|| ManagedMountPoint {
-									host_path: sandbox_abspath.clone(),
-									attrs: MountAttributes {
-										readonly: true,
-										noexec: true,
-									},
-								});
-								// Inherit access down: a child must be at least
-								// as permissive as its covering ancestor, so a
-								// writable/executable parent is not shadowed by a
-								// more restrictive child.
-								if let Some(anc) = &ancestor {
-									if !anc.attrs.readonly {
-										mp.attrs.readonly = false;
-									}
-									if !anc.attrs.noexec {
-										mp.attrs.noexec = false;
-									}
-								}
-								if need_write {
-									mp.attrs.readonly = false;
-								}
-								if need_exec {
-									mp.attrs.noexec = false;
-								}
-								let new_attrs = mp.attrs;
-								match context.sandbox.add_or_update_mount(
-									OsStr::from_bytes(sandbox_abspath.as_bytes()),
-									mp,
-								) {
-									Ok(()) => {
-										// Propagate the (possibly newly granted)
-										// access down to any existing, more
-										// restrictive descendant mounts.
-										inherit_attrs_to_descendants(
-											&context.sandbox,
-											&sandbox_abspath,
-											new_attrs,
-										);
-									}
-									Err(e) => {
-										error!(
-											"error updating mount for {:?}: {}",
-											sandbox_abspath, e
-										);
-									}
-								}
-							}
-						}
-					}
-					_ => {}
+				if req_ctx.still_valid().ok() != Some(true) {
+					continue;
 				}
+				let decision =
+					decide_request(context, &request, &mut req_ctx, &mut denials, uid, gid)
+						.unwrap_or_else(|e| {
+							error!("could not apply grants: {e}");
+							Decision::Deny(libc::EPERM)
+						});
 				if req_ctx.still_valid().ok() != Some(true) {
 					debug!("request is no longer valid; skipping response");
 					continue;
 				}
-				if force_continue {
+				if matches!(decision, Decision::PassThrough) {
 					if let Err(e) = req_ctx.send_continue() {
 						debug!("error continuing request: {}", e);
 					}
@@ -1448,10 +636,8 @@ fn tracing_thread(context: &'static Context) {
 				// the traced process's fd view on allow, or fails the
 				// syscall on deny.
 				let handle = context.sandbox.new_request_handle(request, req_ctx);
-				let res = if let Some(errno) = send_errno {
+				let res = if let Decision::Deny(errno) = decision {
 					handle.deny(errno)
-				} else if send_eperm {
-					handle.deny(libc::EPERM)
 				} else {
 					handle.allow()
 				};
@@ -1589,13 +775,6 @@ fn main() {
 		eprintln!("Unable to create sandbox: {}", e);
 		std::process::exit(1);
 	});
-	let path_res_sandbox = ManagedBindMountSandbox::new(SandboxOptions {
-		disable_userns: true,
-	})
-	.unwrap_or_else(|e| {
-		eprintln!("Unable to create path resolution sandbox: {}", e);
-		std::process::exit(1);
-	});
 	let mut prompter = cli.prompter.clone();
 	let mut qt_prompter_memfd = -1;
 	if cli.qt_prompter {
@@ -1654,7 +833,6 @@ fn main() {
 
 	let context: &'static Context = Box::leak(Box::new(Context {
 		sandbox,
-		path_res_sandbox,
 		tracer: TurnstileTracer::new(TracerOptions::default()).unwrap_or_else(|e| {
 			eprintln!("Unable to create seccomp-unotify tracer: {}", e);
 			std::process::exit(1);
@@ -1677,7 +855,7 @@ fn main() {
 		eprintln!("Unable to watch config file: {}", e);
 		std::process::exit(1);
 	});
-	load_config_into_sandboxes(context).unwrap_or_else(|e| {
+	load_config_into_sandbox(context).unwrap_or_else(|e| {
 		eprintln!("Unable to load config: {}", e);
 		std::process::exit(1);
 	});
